@@ -37,6 +37,20 @@ function chf(n) {
   return new Intl.NumberFormat("de-CH", { style: "currency", currency: "CHF", maximumFractionDigits: 2 }).format(n);
 }
 
+function createProgressBar(total) {
+  const width = 28;
+  const cappedTotal = Math.max(total, 1);
+  return progress => {
+    const current = Math.min(progress, cappedTotal);
+    const ratio = Math.min(current / cappedTotal, 1);
+    const filled = Math.round(ratio * width);
+    const bar = "#".repeat(filled) + "-".repeat(width - filled);
+    const percent = Math.floor(ratio * 100);
+    process.stdout.write(`\r[${bar}] ${percent.toString().padStart(3, " ")}% (${current}/${total})`);
+    if (current >= cappedTotal) process.stdout.write("\n");
+  };
+}
+
 function median(values) {
   if (!values.length) return 0;
   const sorted = [...values].sort((a, b) => a - b);
@@ -81,6 +95,7 @@ function buildStructuredOutputSpec() {
   // Wir erwarten ein Mapping: { items: [{ name, category }] }
   // category muss aus CATEGORY_TAXONOMY stammen (enum).
   return {
+    type: "json_schema",
     name: "product_category_mapping",
     schema: {
       type: "object",
@@ -106,25 +121,20 @@ function buildStructuredOutputSpec() {
 }
 
 function buildPromptForProducts(productNames) {
-  // Kurze, klare Instruktion auf Deutsch (Schweiz).
-  return [
-    {
-      role: "system",
-      content:
-        "Du bist ein präziser Kategorisierer für Schweizer Migros-Kassendaten. " +
-        "Ordne jedes Produkt einer der vorgegebenen Kategorien zu. " +
-        "Wenn unklar, nimm die plausibelste Kategorie. " +
-        "Antworte NUR im geforderten JSON-Format.",
-    },
-    {
-      role: "user",
-      content:
-        "Kategorien:\n" +
-        CATEGORY_TAXONOMY.map(c => `- ${c}`).join("\n") +
-        "\n\nProdukte (jeweils exakt zuordnen):\n" +
-        productNames.map((p, i) => `${i + 1}. ${p}`).join("\n"),
-    },
-  ];
+  const categoriesListing = CATEGORY_TAXONOMY.map(c => `- ${c}`).join("\n");
+  const instructions =
+    "Du bist ein präziser Kategorisierer für Schweizer Migros-Kassendaten. " +
+    "Ordne jedes Produkt genau einer Kategorie aus der Liste zu. " +
+    "Wenn unklar, wähle die plausibelste Kategorie. " +
+    "Antworte ausschliesslich als JSON, passend zum Schema.";
+
+  const userInput =
+    "Kategorien (nur diese verwenden):\n" +
+    categoriesListing +
+    "\n\nProdukte (jeweils exakt zuordnen):\n" +
+    productNames.map((p, i) => `${i + 1}. ${p}`).join("\n");
+
+  return { instructions, userInput };
 }
 
 async function categorizeProductsWithOpenAI(names) {
@@ -134,19 +144,22 @@ async function categorizeProductsWithOpenAI(names) {
 
   // Wir batchen, um Promptgrössen klein zu halten (z. B. 60/Stück).
   const BATCH = 60;
-  const schema = buildStructuredOutputSpec();
+  const format = buildStructuredOutputSpec();
   const mapping = {};
+  const updateProgress = createProgressBar(names.length);
+  updateProgress(0);
 
   for (let i = 0; i < names.length; i += BATCH) {
     const chunk = names.slice(i, i + BATCH);
+    const { instructions, userInput } = buildPromptForProducts(chunk);
 
     const response = await openai.responses.create({
       model: OPENAI_MODEL,
       // Structured outputs (JSON Schema) – stabile JSON-Antwort:
-      response_format: { type: "json_schema", json_schema: schema, strict: true },
-      messages: buildPromptForProducts(chunk),
-      // Sicherheitshalber kurze instructions (Responses API erlaubt 'instructions' ODER messages):
-      // instructions: "Kategorisiere genau laut Schema.",
+      text: { format },
+      instructions,
+      input: userInput,
+      temperature: 0,
     });
 
     // In der offiziellen SDK kann man oft bequem output_text nutzen,
@@ -172,6 +185,8 @@ async function categorizeProductsWithOpenAI(names) {
     for (const item of json.items || []) {
       mapping[item.name] = item.category;
     }
+
+    updateProgress(Math.min(i + chunk.length, names.length));
   }
   return mapping;
 }

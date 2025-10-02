@@ -176,5 +176,6 @@ dist
 
 # End of https://www.toptal.com/developers/gitignore/api/node,macos
 
-# No Data Folder
+# No Data
 /data
+report.html
